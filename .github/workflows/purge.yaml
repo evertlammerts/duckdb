@@ -1,14 +1,92 @@
 name: purge-artifacts
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "artifacts = delete artifacts only; runs = delete whole completed runs (incl. their artifacts and logs)"
+        type: choice
+        options: [artifacts, runs]
+        default: artifacts
 permissions:
   actions: write
+concurrency: purge-artifacts
 jobs:
   purge:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
-      - env:
+      - shell: bash
+        env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          TARGET: ${{ inputs.target }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" -q '.artifacts[].id' |
-            xargs -r -I{} gh api -X DELETE "repos/$REPO/actions/artifacts/{}"
+          if [ "$TARGET" = runs ]; then
+            list="repos/$REPO/actions/runs?per_page=100"
+            jq_ids='.workflow_runs[] | select(.status == "completed" and .id != (env.RUN_ID | tonumber)) | .id'
+            item="repos/$REPO/actions/runs"
+          else
+            list="repos/$REPO/actions/artifacts?per_page=100"
+            jq_ids='.artifacts[] | select(.expired | not) | .id'
+            item="repos/$REPO/actions/artifacts"
+          fi
+
+          # Wait out the primary rate limit if exhausted, otherwise back off briefly.
+          backoff() {
+            local remaining reset wait
+            remaining=$(gh api rate_limit -q .resources.core.remaining)
+            if [ "$remaining" -eq 0 ]; then
+              reset=$(gh api rate_limit -q .resources.core.reset)
+              wait=$(( reset - $(date +%s) + 5 ))
+              echo "Rate limit reached; sleeping ${wait}s until reset"
+              sleep "$(( wait > 0 ? wait : 5 ))"
+            else
+              echo "Request failed ($1); backing off 60s"
+              sleep 60
+            fi
+          }
+
+          del() {
+            local out
+            for attempt in 1 2 3; do
+              if out=$(gh api -X DELETE "$1" 2>&1); then return 0; fi
+              case "$out" in *"HTTP 404"*) return 0 ;; esac   # already gone
+              if [ "$attempt" -lt 3 ]; then backoff "$out"; fi
+            done
+            echo "::warning::Giving up on $1: $out"
+            return 1
+          }
+
+          list_ids() {
+            local out
+            for attempt in 1 2 3; do
+              if out=$(gh api --paginate "$list" -q "$jq_ids" 2>&1); then
+                printf '%s' "$out"; return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then backoff "$out" >&2; fi
+            done
+            echo "::error::Could not list $TARGET: $out" >&2
+            return 1
+          }
+
+          raw=$(list_ids)
+          read -r -d '' -a ids <<< "$raw" || true
+          echo "Found ${#ids[@]} $TARGET to delete"
+
+          deleted=0 failed=0
+          for id in "${ids[@]}"; do
+            if del "$item/$id"; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi
+            if [ $(( (deleted + failed) % 100 )) -eq 0 ]; then echo "Progress: $deleted deleted, $failed failed"; fi
+          done
+
+          raw=$(list_ids)
+          read -r -d '' -a rest <<< "$raw" || true
+          left=${#rest[@]}
+          summary="Deleted $deleted $TARGET, $failed failed, $left remaining"
+          echo "$summary"
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$left" -gt 0 ]; then
+            echo "::error::$left $TARGET remain; run the workflow again later"
+            exit 1
+          fi
