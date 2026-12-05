@@ -1,0 +1,14 @@
+name: purge-artifacts
+on: workflow_dispatch
+permissions:
+  actions: write
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" -q '.artifacts[].id' |
+            xargs -r -I{} gh api -X DELETE "repos/$REPO/actions/artifacts/{}"
